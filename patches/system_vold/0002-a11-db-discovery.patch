@@ -1,0 +1,140 @@
+--- a/Decrypt.cpp
++++ b/Decrypt.cpp
+@@ -82,6 +82,7 @@
+ #include "fscrypt-common.h"
+ #include "HashPassword.h"
+ #include "KeystoreInfo.hpp"
++#include <sqlite3.h>
+ #include "KeyStorage.h"
+ #include "android/os/IVold.h"
+ 
+@@ -500,6 +501,103 @@
+ 		return found;
+ 	}
+ 
++	// Dump what is actually on the data partition so we can tell whether the
++	// A11 key is in legacy blob files (user_N) or in the sqlite database.
++	static void Dump_Legacy_Keystore_Dir(const userid_t user_id) {
++		char path[PATH_MAX];
++		snprintf(path, sizeof(path), "/data/misc/keystore/user_%d", user_id);
++		DIR* dir = opendir(path);
++		if (!dir) {
++			printf("A11 compat: cannot list '%s'\n", path);
++			return;
++		}
++		struct dirent* de = nullptr;
++		while ((de = readdir(dir)) != nullptr) {
++			printf("A11 compat: legacy file '%s'\n", de->d_name);
++		}
++		closedir(dir);
++	}
++
++	static void Add_Candidate(std::vector<AliasCandidate>& candidates, ks2::Domain domain, int64_t nspace, const std::string& alias) {
++		for (const auto& c : candidates) {
++			if (c.domain == domain && c.nspace == nspace && c.alias == alias) return;
++		}
++		candidates.push_back({domain, nspace, alias});
++	}
++
++	// The A11 alias subid is the sp-handle with leading zeroes removed. Try
++	// every alias/domain combination that either keystore generation could use.
++	static void Add_Alias_And_Variants(std::vector<AliasCandidate>& candidates, const std::string& alias) {
++		const std::string a11_prefix("USRSKEY_");
++		const std::string a12_prefix("synthetic_password_");
++		std::string plain = alias;
++		if (plain.compare(0, a11_prefix.size(), a11_prefix) == 0) plain = plain.substr(a11_prefix.size());
++		std::string subid = (plain.compare(0, a12_prefix.size(), a12_prefix) == 0)
++				? plain.substr(a12_prefix.size()) : plain;
++		std::size_t first = subid.find_first_not_of('0');
++		if (first != std::string::npos && first > 0) subid = subid.substr(first);
++		const std::string a11_alias = a11_prefix + a12_prefix + subid;
++		const std::string plain_alias = a12_prefix + subid;
++		Add_Candidate(candidates, ks2::Domain::SELINUX, NAMESPACE_LOCKSETTINGS, plain_alias);
++		Add_Candidate(candidates, ks2::Domain::SELINUX, NAMESPACE_LOCKSETTINGS, a11_alias);
++		Add_Candidate(candidates, ks2::Domain::APP, 0, plain_alias);
++		Add_Candidate(candidates, ks2::Domain::APP, 1000, plain_alias);
++		Add_Candidate(candidates, ks2::Domain::APP, 0, a11_alias);
++		Add_Candidate(candidates, ks2::Domain::APP, 1000, a11_alias);
++	}
++
++	// keystore2 is started with /tmp/misc/keystore as its database directory.
++	// The A12 code copies the source DB there only for the default-password path,
++	// so on the password path it may be looking at an empty database.
++	static void Discover_From_Db(std::vector<AliasCandidate>& candidates) {
++		struct stat st;
++		const char* src = "/data/misc/keystore/persistent.sqlite";
++		printf("A11 compat: source db '%s': %s\n", src, stat(src, &st) == 0 ? "present" : "missing");
++		copySqliteDb();
++		const char* path = "/tmp/misc/keystore/persistent.sqlite";
++		sqlite3* db = nullptr;
++		if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
++			printf("A11 compat: cannot open '%s': %s\n", path, db ? sqlite3_errmsg(db) : "oom");
++			if (db) sqlite3_close(db);
++			return;
++		}
++		auto dump = [&](const char* sql, int columns) {
++			sqlite3_stmt* stmt = nullptr;
++			if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return;
++			while (sqlite3_step(stmt) == SQLITE_ROW) {
++				if (columns == 3) {
++					const int domain = sqlite3_column_int(stmt, 0);
++					const int64_t nspace = sqlite3_column_int64(stmt, 1);
++					const unsigned char* text = sqlite3_column_text(stmt, 2);
++					const std::string alias = text ? reinterpret_cast<const char*>(text) : "";
++					printf("A11 compat: DB domain=%d nspace=%lld alias='%s'\n",
++						   domain, (long long)nspace, alias.c_str());
++					if (alias.find("synthetic_password") != std::string::npos) {
++						Add_Candidate(candidates, static_cast<ks2::Domain>(domain), nspace, alias);
++						Add_Alias_And_Variants(candidates, alias);
++					}
++				} else {
++					const unsigned char* text = sqlite3_column_text(stmt, 0);
++					const std::string name = text ? reinterpret_cast<const char*>(text) : "";
++					printf("A11 compat: legacy DB name='%s'\n", name.c_str());
++					if (name.find("synthetic_password") != std::string::npos) {
++						Add_Alias_And_Variants(candidates, name);
++					}
++				}
++			}
++			sqlite3_finalize(stmt);
++		};
++		dump("SELECT domain, namespace, alias FROM persistent.keyentry", 3);
++		dump("SELECT name FROM keyentry", 1);
++		sqlite3_close(db);
++		// keystore2 already has its database open; make it reopen the copied DB.
++		printf("A11 compat: restarting keystore2 to reload copied DB\n");
++		property_set("ctl.stop", "keystore2");
++		sleep(1);
++		property_set("ctl.start", "keystore2");
++		sleep(1);
++	}
++
+ 	void copySqliteDb() {
+ 		std::string keystore_path = "/tmp/misc/keystore/";
+ 		std::string dst = keystore_path + "persistent.sqlite";
+@@ -576,20 +674,12 @@
+ 			};
+ 			std::vector<AliasCandidate> alias_candidates;
+ 			alias_candidates.push_back({ks2::Domain::SELINUX, NAMESPACE_LOCKSETTINGS, keystore_alias});
++			Dump_Legacy_Keystore_Dir(user_id);
+ 			std::string legacy_subid;
+-			if (Find_Legacy_Keystore_Alias_SubID_And_Prep_Files(user_id, legacy_subid) && !legacy_subid.empty()) {
+-				const std::string A12_prefix("synthetic_password_");
+-				const std::string A11_prefix("USRSKEY_synthetic_password_");
+-				// Strip leading zeros, as the A11 keystore alias sometimes omitted them.
+-				std::string subid = legacy_subid;
+-				std::size_t first_one = subid.find_first_not_of('0');
+-				if (first_one != std::string::npos && first_one > 0) subid = subid.substr(first_one);
+-				alias_candidates.push_back({ks2::Domain::APP, 0, A12_prefix + subid});
+-				alias_candidates.push_back({ks2::Domain::APP, 1000, A12_prefix + subid});
+-				alias_candidates.push_back({ks2::Domain::APP, 0, A11_prefix + subid});
+-				alias_candidates.push_back({ks2::Domain::APP, 1000, A11_prefix + subid});
+-				alias_candidates.push_back({ks2::Domain::SELINUX, NAMESPACE_LOCKSETTINGS, A12_prefix + subid});
+-			}
++			Find_Legacy_Keystore_Alias_SubID_And_Prep_Files(user_id, legacy_subid);
++			Add_Alias_And_Variants(alias_candidates, keystore_alias);
++			Discover_From_Db(alias_candidates);
++			if (!legacy_subid.empty()) Add_Alias_And_Variants(alias_candidates, "synthetic_password_" + legacy_subid);
+ 			int32_t error_code;
+ 			unsigned char* cipher_text = (unsigned char*)byteptr + 12; // The cipher text comes immediately after the IV
+ 			std::string cipher_text_str(byteptr, byteptr + spblob_data.size() - 14);
