@@ -1,0 +1,252 @@
+--- a/Decrypt.cpp
++++ b/Decrypt.cpp
+@@ -82,6 +82,24 @@
+ #include "fscrypt-common.h"
+ #include "HashPassword.h"
+ #include "KeystoreInfo.hpp"
++// sqlite3 is not in this target's include path. Forward declare the small
++// subset we use; recovery already links libsqlite.so so these resolve at link.
++struct sqlite3;
++struct sqlite3_stmt;
++extern "C" {
++int sqlite3_open_v2(const char*, sqlite3**, int, const char**);
++int sqlite3_close(sqlite3*);
++const char* sqlite3_errmsg(sqlite3*);
++int sqlite3_prepare_v2(sqlite3*, const char*, int, sqlite3_stmt**, const char**);
++int sqlite3_step(sqlite3_stmt*);
++int sqlite3_finalize(sqlite3_stmt*);
++int sqlite3_column_int(sqlite3_stmt*, int);
++long long sqlite3_column_int64(sqlite3_stmt*, int);
++const unsigned char* sqlite3_column_text(sqlite3_stmt*, int);
++}
++#define SQLITE_OK 0
++#define SQLITE_ROW 100
++#define SQLITE_OPEN_READONLY 0x00000001
+ #include "KeyStorage.h"
+ #include "android/os/IVold.h"
+ 
+@@ -444,8 +462,165 @@
+ 		}
+ 	}
+ 
+-	void copySqliteDb() {
+-		std::string keystore_path = "/tmp/misc/keystore/";
++	struct AliasCandidate {
++		ks2::Domain domain;
++		int64_t nspace;
++		std::string alias;
++	};
++
++	void copySqliteDb();
++
++	// A11 compatibility: on Android 11 the SP key lives either in the legacy
++	// keystore files (/data/misc/keystore/user_<uid>/USRSKEY_synthetic_password_<subid>)
++	// or in /data/misc/keystore/persistent.sqlite. Stage both into the directory
++	// keystore2 uses (/tmp/misc/keystore, see keystore2.rc).
++	static bool Find_Legacy_Keystore_Alias_SubID_And_Prep_Files(const userid_t user_id, std::string& keystoreid) {
++		const char* prefix = "USRSKEY_synthetic_password_";
++		char source_path[PATH_MAX];
++		snprintf(source_path, sizeof(source_path), "/data/misc/keystore/user_%d", user_id);
++		std::string source_dir = std::string(source_path) + "/";
++		char user_dir[PATH_MAX];
++		snprintf(user_dir, sizeof(user_dir), "user_%d", user_id);
++
++		mkdir("/tmp/misc", 0755);
++		mkdir("/tmp/misc/keystore", 0755);
++		std::string destination_path = std::string("/tmp/misc/keystore/") + user_dir;
++		if (mkdir(destination_path.c_str(), 0755) && errno != EEXIST) {
++			printf("A11 compat: failed to mkdir '%s' %s\n", destination_path.c_str(), strerror(errno));
++			return false;
++		}
++		destination_path += "/";
++
++		DIR* dir = opendir(source_path);
++		if (!dir) {
++			printf("A11 compat: cannot open '%s'\n", source_path);
++			return false;
++		}
++		const size_t prefix_len = strlen(prefix);
++		bool found = false;
++		struct dirent* de = nullptr;
++		while ((de = readdir(dir)) != nullptr) {
++			if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
++			if (!found) {
++				const size_t len = strlen(de->d_name);
++				if (len > prefix_len && !strncmp(de->d_name, prefix, prefix_len)) {
++					std::string file(de->d_name);
++					std::size_t pos = file.find_last_of('_');
++					if (pos != std::string::npos) {
++						keystoreid = file.substr(pos + 1);
++						printf("A11 compat: legacy alias subid '%s'\n", keystoreid.c_str());
++						found = true;
++					}
++				}
++			}
++			std::ifstream srcif((source_dir + de->d_name).c_str(), std::ios::binary);
++			std::string dst = destination_path + de->d_name;
++			std::size_t uid = dst.find("1000");
++			if (uid != std::string::npos) dst.replace(uid, 4, "0");
++			std::ofstream dstof(dst.c_str(), std::ios::binary);
++			dstof << srcif.rdbuf();
++			srcif.close();
++			dstof.close();
++		}
++		closedir(dir);
++		return found;
++	}
++
++	static void Dump_Legacy_Keystore_Dir(const userid_t user_id) {
++		char path[PATH_MAX];
++		snprintf(path, sizeof(path), "/data/misc/keystore/user_%d", user_id);
++		DIR* dir = opendir(path);
++		if (!dir) {
++			printf("A11 compat: cannot list '%s'\n", path);
++			return;
++		}
++		struct dirent* de = nullptr;
++		while ((de = readdir(dir)) != nullptr) {
++			printf("A11 compat: legacy file '%s'\n", de->d_name);
++		}
++		closedir(dir);
++	}
++
++	static void Add_Candidate(std::vector<AliasCandidate>& candidates, ks2::Domain domain, int64_t nspace, const std::string& alias) {
++		for (const auto& c : candidates) {
++			if (c.domain == domain && c.nspace == nspace && c.alias == alias) return;
++		}
++		candidates.push_back({domain, nspace, alias});
++	}
++
++	// The A11 alias subid is the sp-handle with leading zeroes removed. Try all
++	// alias/domain combinations that either keystore generation could have used.
++	static void Add_Alias_And_Variants(std::vector<AliasCandidate>& candidates, const std::string& alias) {
++		const std::string a11_prefix("USRSKEY_");
++		const std::string a12_prefix("synthetic_password_");
++		std::string plain = alias;
++		if (plain.compare(0, a11_prefix.size(), a11_prefix) == 0) plain = plain.substr(a11_prefix.size());
++		std::string subid = (plain.compare(0, a12_prefix.size(), a12_prefix) == 0)
++				? plain.substr(a12_prefix.size()) : plain;
++		std::size_t first = subid.find_first_not_of('0');
++		if (first != std::string::npos && first > 0) subid = subid.substr(first);
++		const std::string a11_alias = a11_prefix + a12_prefix + subid;
++		const std::string plain_alias = a12_prefix + subid;
++		Add_Candidate(candidates, ks2::Domain::SELINUX, NAMESPACE_LOCKSETTINGS, plain_alias);
++		Add_Candidate(candidates, ks2::Domain::SELINUX, NAMESPACE_LOCKSETTINGS, a11_alias);
++		Add_Candidate(candidates, ks2::Domain::APP, 0, plain_alias);
++		Add_Candidate(candidates, ks2::Domain::APP, 1000, plain_alias);
++		Add_Candidate(candidates, ks2::Domain::APP, 0, a11_alias);
++		Add_Candidate(candidates, ks2::Domain::APP, 1000, a11_alias);
++	}
++
++	// The A12 path copies the keystore DB only for the default password. On the
++	// password path keystore2 is left looking at an empty database.
++	static void Discover_From_Db(std::vector<AliasCandidate>& candidates) {
++		struct stat st;
++		const char* src = "/data/misc/keystore/persistent.sqlite";
++		printf("A11 compat: source db '%s': %s\n", src, stat(src, &st) == 0 ? "present" : "missing");
++		copySqliteDb();
++		const char* path = "/tmp/misc/keystore/persistent.sqlite";
++		sqlite3* db = nullptr;
++		if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
++			printf("A11 compat: cannot open '%s': %s\n", path, db ? sqlite3_errmsg(db) : "oom");
++			if (db) sqlite3_close(db);
++			return;
++		}
++		auto dump = [&](const char* sql, int columns) {
++			sqlite3_stmt* stmt = nullptr;
++			if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return;
++			while (sqlite3_step(stmt) == SQLITE_ROW) {
++				if (columns == 3) {
++					const int domain = sqlite3_column_int(stmt, 0);
++					const int64_t nspace = sqlite3_column_int64(stmt, 1);
++					const unsigned char* raw = sqlite3_column_text(stmt, 2);
++					const std::string alias = raw ? reinterpret_cast<const char*>(raw) : "";
++					printf("A11 compat: DB domain=%d nspace=%lld alias='%s'\n",
++						   domain, (long long)nspace, alias.c_str());
++					if (alias.find("synthetic_password") != std::string::npos) {
++						Add_Candidate(candidates, static_cast<ks2::Domain>(domain), nspace, alias);
++						Add_Alias_And_Variants(candidates, alias);
++					}
++				} else {
++					const unsigned char* raw = sqlite3_column_text(stmt, 0);
++					const std::string name = raw ? reinterpret_cast<const char*>(raw) : "";
++					printf("A11 compat: legacy DB name='%s'\n", name.c_str());
++					if (name.find("synthetic_password") != std::string::npos) {
++						Add_Alias_And_Variants(candidates, name);
++					}
++				}
++			}
++			sqlite3_finalize(stmt);
++		};
++		dump("SELECT domain, namespace, alias FROM persistent.keyentry", 3);
++		dump("SELECT name FROM keyentry", 1);
++		sqlite3_close(db);
++		// keystore2 opened its DB at startup; make it reopen the copied file.
++		printf("A11 compat: restarting keystore2 to reload copied DB\n");
++		property_set("ctl.stop", "keystore2");
++		sleep(1);
++		property_set("ctl.start", "keystore2");
++		sleep(1);
++	}
++
++	void copySqliteDb() {		std::string keystore_path = "/tmp/misc/keystore/";
+ 		std::string dst = keystore_path + "persistent.sqlite";
+ 		std::string src = "/data/misc/keystore/persistent.sqlite";
+ 		std::ifstream srcif(src.c_str(), std::ios::binary);
+@@ -509,6 +684,19 @@
+ 			KeystoreInfo keystore_info;
+ 			std::string handle = keystore_info.getHandle(user_id);
+ 			std::string keystore_alias = keystore_info.getAlias(handle);
++
++			// A11 compatibility: try the A12 descriptor first, then A11 forms.
++			std::vector<AliasCandidate> alias_candidates;
++			Add_Candidate(alias_candidates, ks2::Domain::SELINUX, NAMESPACE_LOCKSETTINGS, keystore_alias);
++			Dump_Legacy_Keystore_Dir(user_id);
++			std::string legacy_subid;
++			Find_Legacy_Keystore_Alias_SubID_And_Prep_Files(user_id, legacy_subid);
++			Add_Alias_And_Variants(alias_candidates, keystore_alias);
++			Discover_From_Db(alias_candidates);
++			if (!legacy_subid.empty()) {
++				Add_Alias_And_Variants(alias_candidates, "synthetic_password_" + legacy_subid);
++			}
++
+ 			int32_t error_code;
+ 			unsigned char* cipher_text = (unsigned char*)byteptr + 12; // The cipher text comes immediately after the IV
+ 			std::string cipher_text_str(byteptr, byteptr + spblob_data.size() - 14);
+@@ -526,14 +714,29 @@
+ 			ks2::KeyEntryResponse keyEntryResponse;
+ 			::ndk::SpAIBinder keystoreBinder(AServiceManager_checkService("android.system.keystore2.IKeystoreService/default"));
+ 			auto keystore = ks2::IKeystoreService::fromBinder(keystoreBinder);
+-			auto rc = keystore->getKeyEntry(keyDescriptor(keystore_alias), &keyEntryResponse);
+-			if (!rc.isOk()) {
+-				auto error = unwrapError(rc);
+-				if (ks2::ResponseCode(error) == ks2::ResponseCode::KEY_NOT_FOUND) {
+-					printf("key not found\n");
+-				} else {
+-					printf("Failed to get key entry: %s\n", rc.getDescription().c_str());
++			bool key_found = false;
++			for (const auto& candidate : alias_candidates) {
++				ks2::KeyDescriptor desc = {
++					.domain = candidate.domain,
++					.nspace = candidate.nspace,
++					.alias = candidate.alias,
++					.blob = {},
++				};
++				ks2::KeyEntryResponse candidate_response;
++				auto rc = keystore->getKeyEntry(desc, &candidate_response);
++				if (rc.isOk()) {
++					printf("A11 compat: found key alias '%s' domain %d nspace %lld\n",
++						   candidate.alias.c_str(), (int)candidate.domain, (long long)candidate.nspace);
++					keyEntryResponse = candidate_response;
++					key_found = true;
++					break;
+ 				}
++				printf("A11 compat: getKeyEntry failed for alias '%s' domain %d nspace %lld: %s\n",
++					   candidate.alias.c_str(), (int)candidate.domain, (long long)candidate.nspace,
++					   rc.getDescription().c_str());
++			}
++			if (!key_found) {
++				printf("key not found\n");
+ 				return disk_decryption_secret_key;
+ 			}
+ 			std::variant<int, ks2::KeyEntryResponse> response = keyEntryResponse;
