@@ -1,23 +1,25 @@
 --- a/Decrypt.cpp
 +++ b/Decrypt.cpp
-@@ -82,6 +82,24 @@
+@@ -82,6 +82,26 @@
  #include "fscrypt-common.h"
  #include "HashPassword.h"
  #include "KeystoreInfo.hpp"
-+// sqlite3 is not in this target's include path. Forward declare the small
-+// subset we use; recovery already links libsqlite.so so these resolve at link.
++// sqlite3 is not in this target's include path. Declare the small subset we
++// use as WEAK symbols: libtar.so does not link libsqlite.so, and --no-undefined
++// rejects strong undefined symbols. libsqlite.so is already loaded transitively
++// (recovery links it directly; libtar via libkeystoreinfo).
 +struct sqlite3;
 +struct sqlite3_stmt;
 +extern "C" {
-+int sqlite3_open_v2(const char*, sqlite3**, int, const char**);
-+int sqlite3_close(sqlite3*);
-+const char* sqlite3_errmsg(sqlite3*);
-+int sqlite3_prepare_v2(sqlite3*, const char*, int, sqlite3_stmt**, const char**);
-+int sqlite3_step(sqlite3_stmt*);
-+int sqlite3_finalize(sqlite3_stmt*);
-+int sqlite3_column_int(sqlite3_stmt*, int);
-+long long sqlite3_column_int64(sqlite3_stmt*, int);
-+const unsigned char* sqlite3_column_text(sqlite3_stmt*, int);
++__attribute__((weak)) int sqlite3_open_v2(const char*, sqlite3**, int, const char**);
++__attribute__((weak)) int sqlite3_close(sqlite3*);
++__attribute__((weak)) const char* sqlite3_errmsg(sqlite3*);
++__attribute__((weak)) int sqlite3_prepare_v2(sqlite3*, const char*, int, sqlite3_stmt**, const char**);
++__attribute__((weak)) int sqlite3_step(sqlite3_stmt*);
++__attribute__((weak)) int sqlite3_finalize(sqlite3_stmt*);
++__attribute__((weak)) int sqlite3_column_int(sqlite3_stmt*, int);
++__attribute__((weak)) long long sqlite3_column_int64(sqlite3_stmt*, int);
++__attribute__((weak)) const unsigned char* sqlite3_column_text(sqlite3_stmt*, int);
 +}
 +#define SQLITE_OK 0
 +#define SQLITE_ROW 100
@@ -25,7 +27,7 @@
  #include "KeyStorage.h"
  #include "android/os/IVold.h"
  
-@@ -444,8 +462,165 @@
+@@ -444,8 +464,172 @@
  		}
  	}
  
@@ -39,10 +41,10 @@
 +
 +	void copySqliteDb();
 +
-+	// A11 compatibility: on Android 11 the SP key lives either in the legacy
-+	// keystore files (/data/misc/keystore/user_<uid>/USRSKEY_synthetic_password_<subid>)
-+	// or in /data/misc/keystore/persistent.sqlite. Stage both into the directory
-+	// keystore2 uses (/tmp/misc/keystore, see keystore2.rc).
++	// A11: the SP key is either a legacy blob file under
++	// /data/misc/keystore/user_<uid>/USRSKEY_synthetic_password_<subid> or in
++	// /data/misc/keystore/persistent.sqlite. Stage both into /tmp/misc/keystore,
++	// which is the DB directory keystore2 is started with (see keystore2.rc).
 +	static bool Find_Legacy_Keystore_Alias_SubID_And_Prep_Files(const userid_t user_id, std::string& keystoreid) {
 +		const char* prefix = "USRSKEY_synthetic_password_";
 +		char source_path[PATH_MAX];
@@ -117,8 +119,8 @@
 +		candidates.push_back({domain, nspace, alias});
 +	}
 +
-+	// The A11 alias subid is the sp-handle with leading zeroes removed. Try all
-+	// alias/domain combinations that either keystore generation could have used.
++	// A11 subid is the sp-handle with leading zeroes stripped. Try every
++	// alias/domain combination either keystore generation could have used.
 +	static void Add_Alias_And_Variants(std::vector<AliasCandidate>& candidates, const std::string& alias) {
 +		const std::string a11_prefix("USRSKEY_");
 +		const std::string a12_prefix("synthetic_password_");
@@ -138,13 +140,26 @@
 +		Add_Candidate(candidates, ks2::Domain::APP, 1000, a11_alias);
 +	}
 +
-+	// The A12 path copies the keystore DB only for the default password. On the
-+	// password path keystore2 is left looking at an empty database.
++	// The A12 path copies the source DB only for the default password. On the
++	// password path keystore2 is left with an empty database.
 +	static void Discover_From_Db(std::vector<AliasCandidate>& candidates) {
 +		struct stat st;
 +		const char* src = "/data/misc/keystore/persistent.sqlite";
 +		printf("A11 compat: source db '%s': %s\n", src, stat(src, &st) == 0 ? "present" : "missing");
 +		copySqliteDb();
++		// keystore2 opened its DB at startup; make it reopen the copied file.
++		printf("A11 compat: restarting keystore2 to reload copied DB\n");
++		property_set("ctl.stop", "keystore2");
++		sleep(1);
++		property_set("ctl.start", "keystore2");
++		sleep(1);
++
++		if (!sqlite3_open_v2 || !sqlite3_close || !sqlite3_errmsg || !sqlite3_prepare_v2 ||
++			!sqlite3_step || !sqlite3_finalize || !sqlite3_column_int ||
++			!sqlite3_column_int64 || !sqlite3_column_text) {
++			printf("A11 compat: sqlite3 symbols unresolved; skipping DB dump\n");
++			return;
++		}
 +		const char* path = "/tmp/misc/keystore/persistent.sqlite";
 +		sqlite3* db = nullptr;
 +		if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
@@ -181,19 +196,13 @@
 +		dump("SELECT domain, namespace, alias FROM persistent.keyentry", 3);
 +		dump("SELECT name FROM keyentry", 1);
 +		sqlite3_close(db);
-+		// keystore2 opened its DB at startup; make it reopen the copied file.
-+		printf("A11 compat: restarting keystore2 to reload copied DB\n");
-+		property_set("ctl.stop", "keystore2");
-+		sleep(1);
-+		property_set("ctl.start", "keystore2");
-+		sleep(1);
 +	}
 +
 +	void copySqliteDb() {		std::string keystore_path = "/tmp/misc/keystore/";
  		std::string dst = keystore_path + "persistent.sqlite";
  		std::string src = "/data/misc/keystore/persistent.sqlite";
  		std::ifstream srcif(src.c_str(), std::ios::binary);
-@@ -509,6 +684,19 @@
+@@ -509,6 +693,19 @@
  			KeystoreInfo keystore_info;
  			std::string handle = keystore_info.getHandle(user_id);
  			std::string keystore_alias = keystore_info.getAlias(handle);
@@ -213,7 +222,7 @@
  			int32_t error_code;
  			unsigned char* cipher_text = (unsigned char*)byteptr + 12; // The cipher text comes immediately after the IV
  			std::string cipher_text_str(byteptr, byteptr + spblob_data.size() - 14);
-@@ -526,14 +714,29 @@
+@@ -526,14 +723,29 @@
  			ks2::KeyEntryResponse keyEntryResponse;
  			::ndk::SpAIBinder keystoreBinder(AServiceManager_checkService("android.system.keystore2.IKeystoreService/default"));
  			auto keystore = ks2::IKeystoreService::fromBinder(keystoreBinder);
