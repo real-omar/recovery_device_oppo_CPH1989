@@ -74,7 +74,7 @@ export FOX_BUILD_TYPE="Stable"
 export FOX_TARGET_DEVICES="CPH1989,OP4C4B,OP4C4BL1"
 export TARGET_DEVICE_ALT="OP4C4B"
 export FOX_MAINTAINER_PATCH_VERSION="2"
-#export FOX_VARIANT="Crypto"
+export FOX_VARIANT="Advanced"
 
 # status bar
 export OF_SCREEN_H="2340"
